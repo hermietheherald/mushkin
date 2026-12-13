@@ -43,7 +43,9 @@ NUM_CORES=$(sysctl -n hw.ncpu)
 NATIVE_ARCH=$(uname -m)
 
 # Use Homebrew LLVM — Apple's clang doesn't support C++26
-if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
+if [ -n "$CC" ] && [ -n "$CXX" ]; then
+    : # Compiler chosen by the caller (CI pins an LLVM that can build Qt 6.9.3).
+elif [ -x /opt/homebrew/opt/llvm/bin/clang ]; then
     export CC=/opt/homebrew/opt/llvm/bin/clang
     export CXX=/opt/homebrew/opt/llvm/bin/clang++
 elif [ -x /usr/local/opt/llvm/bin/clang ]; then
