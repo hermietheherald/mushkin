@@ -5,6 +5,11 @@ name: Private Build
 
 on:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: 'Also build the macOS app'
+        type: boolean
+        default: true
 
 env:
   QT_VERSION: "6.9.3"
@@ -62,6 +67,9 @@ jobs:
 
       - name: Build
         run: cmake --build build --parallel
+        env:
+          # Test discovery runs the GUI test binaries at build time.
+          QT_QPA_PLATFORM: offscreen
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
@@ -70,6 +78,7 @@ jobs:
 
   build-macos:
     name: Build macOS
+    if: ${{ inputs.macos }}
     runs-on: macos-latest
     timeout-minutes: 150
     steps:
