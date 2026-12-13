@@ -11,8 +11,11 @@
 
 #include "../src/world/lua_api/lua_common.h"
 #include "../src/world/script_engine.h"
+#include "../src/world/sound_manager.h"
 #include "../src/world/world_document.h"
 #include "fixtures/world_fixtures.h"
+#include <QTemporaryFile>
+#include <QtEndian>
 
 // Test fixture for Sound API tests
 class SoundApiTest : public LuaWorldTest {
@@ -216,6 +219,94 @@ TEST_F(SoundApiTest, Buffer0EmptyFilenameReturnsBadParameter)
     int result = getGlobalInt("result");
     EXPECT_EQ(result, eBadParameter)
         << "PlaySound(0, '', ...) should return eBadParameter (buffer 0 not valid for adjust)";
+}
+
+// ---------------------------------------------------------------------------
+// wavDurationMs: buffers are released by duration, read from the WAV header
+// instead of a QAudioDecoder probe (deleting the probe mid-decode crashed
+// Qt 6.9's macOS decoder).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+QByteArray chunk(const QByteArray& id, const QByteArray& body, quint32 declaredSize)
+{
+    QByteArray out = id;
+    char size[4];
+    qToLittleEndian<quint32>(declaredSize, size);
+    out.append(size, 4);
+    out.append(body);
+    if (body.size() & 1)
+        out.append('\0'); // pad byte
+    return out;
+}
+
+QByteArray chunk(const QByteArray& id, const QByteArray& body)
+{
+    return chunk(id, body, static_cast<quint32>(body.size()));
+}
+
+// PCM fmt chunk body: format, channels, rate, byte rate, block align, bits.
+QByteArray pcmFormat(quint16 channels, quint32 rate, quint16 bits)
+{
+    QByteArray fmt(16, '\0');
+    const quint16 align = channels * bits / 8;
+    qToLittleEndian<quint16>(1, fmt.data());
+    qToLittleEndian<quint16>(channels, fmt.data() + 2);
+    qToLittleEndian<quint32>(rate, fmt.data() + 4);
+    qToLittleEndian<quint32>(rate * align, fmt.data() + 8);
+    qToLittleEndian<quint16>(align, fmt.data() + 12);
+    qToLittleEndian<quint16>(bits, fmt.data() + 14);
+    return fmt;
+}
+
+QByteArray riff(const QByteArray& chunks)
+{
+    return chunk("RIFF", "WAVE" + chunks);
+}
+
+qint64 durationOf(const QByteArray& bytes)
+{
+    QTemporaryFile file;
+    EXPECT_TRUE(file.open());
+    file.write(bytes);
+    file.flush();
+    return SoundManager::wavDurationMs(file.fileName());
+}
+
+} // namespace
+
+TEST(WavDurationTest, ReadsDurationFromHeader)
+{
+    // 22050 Hz mono 16-bit: 44100 bytes a second, so 22050 bytes is 500 ms.
+    const QByteArray wav =
+        riff(chunk("fmt ", pcmFormat(1, 22050, 16)) + chunk("data", QByteArray(22050, '\0')));
+    EXPECT_EQ(durationOf(wav), 500);
+}
+
+TEST(WavDurationTest, SkipsOtherChunksAndTheirPadding)
+{
+    // An odd-sized LIST chunk is padded to an even size before the data chunk.
+    const QByteArray wav = riff(chunk("fmt ", pcmFormat(2, 44100, 16)) +
+                                chunk("LIST", QByteArray(7, 'x')) +
+                                chunk("data", QByteArray(176400, '\0')));
+    EXPECT_EQ(durationOf(wav), 1000);
+}
+
+TEST(WavDurationTest, ClampsDataSizeToTheFile)
+{
+    // Streamed WAVs declare 0xFFFFFFFF bytes of data.
+    const QByteArray wav = riff(chunk("fmt ", pcmFormat(1, 8000, 8)) +
+                                chunk("data", QByteArray(4000, '\0'), 0xFFFFFFFFu));
+    EXPECT_EQ(durationOf(wav), 500);
+}
+
+TEST(WavDurationTest, RejectsFilesThatAreNotWav)
+{
+    EXPECT_EQ(durationOf("ID3\x04 not a wave file"), -1);
+    EXPECT_EQ(durationOf(riff(chunk("data", QByteArray(100, '\0')))), -1) << "no fmt chunk";
+    EXPECT_EQ(durationOf(riff(chunk("fmt ", pcmFormat(1, 8000, 8)))), -1) << "no data chunk";
+    EXPECT_EQ(SoundManager::wavDurationMs("/nonexistent/file.wav"), -1);
 }
 
 // M48: Single-character filename is rejected (strlen < 2 in original).

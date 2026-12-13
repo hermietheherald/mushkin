@@ -43,6 +43,7 @@
 #include <QNetworkRequest>
 #include <QSpatialSound>
 #include <QUrl>
+#include <QtEndian>
 #include <QVector3D>
 #include <cmath>  // for pow()
 #include <memory> // for std::weak_ptr
@@ -192,8 +193,8 @@ bool SoundManager::isSoundBufferAvailable(qint16 buffer)
  * releaseInactiveSoundBuffers - Clear isPlaying for non-looping sounds that have finished.
  *
  * QSpatialSound has no playback-completion signal or playbackState() query.
- * We detect completion by comparing elapsed time against the file duration that was
- * probed asynchronously via QAudioDecoder when the sound started.  If duration is
+ * We detect completion by comparing elapsed time against the file duration, read from
+ * the WAV header (or decoded, for other formats) when the sound started.  If duration is
  * not yet known (probe still in flight or failed) we leave isPlaying set to avoid
  * premature buffer recycling.
  *
@@ -312,18 +313,45 @@ qint32 SoundManager::playSound(qint16 buffer, const QString& filename, bool loop
     // Release any inactive buffers first (free up stopped sounds)
     releaseInactiveSoundBuffers();
 
+    // A bad buffer number is reported before a missing file, as before.
+    if (buffer < 0 || buffer > MAX_SOUND_BUFFERS) {
+        qWarning() << "playSound: Invalid buffer" << buffer;
+        return eBadParameter;
+    }
+
+    // Resolve the file before choosing a buffer: whether a buffer may take
+    // this file depends on the file (see reloadIsUnsafe()).
+    QString fullPath = resolveFilePath(filename);
+
+    // Path length limit (original: methods_sounds.cpp:169-170)
+    if (fullPath.length() > 127)
+        return eBadParameter;
+
+    if (!QFile::exists(fullPath)) {
+        qWarning() << "playSound: File not found:" << fullPath;
+        return eFileNotFound;
+    }
+
     // Buffer 0 = auto-select free buffer (matches original MUSHclient behavior)
     if (buffer == 0) {
         // Search first half of buffers for a free one (like original)
         for (int i = 0; i < (MAX_SOUND_BUFFERS / 2); i++) {
-            if (!m_soundBuffers[i].isPlaying) {
+            if (!m_soundBuffers[i].isPlaying && !reloadIsUnsafe(i, fullPath)) {
                 buffer = i + 1; // Convert to 1-based
                 break;
             }
         }
-        // No free buffer found? Use buffer 1
-        if (buffer == 0)
-            buffer = 1;
+        // No free buffer found? The original uses buffer 1.  If buffer 1 is
+        // still decoding its last file, take the next first-half buffer that
+        // is not, so a burst of sounds cannot crash the decoder.
+        for (int i = 0; buffer == 0 && i < (MAX_SOUND_BUFFERS / 2); i++) {
+            if (!reloadIsUnsafe(i, fullPath))
+                buffer = i + 1;
+        }
+        if (buffer == 0) {
+            qDebug() << "playSound: skipped" << filename << "(every buffer is still decoding)";
+            return eCannotPlaySound;
+        }
     }
 
     // Convert 1-based to 0-based
@@ -342,23 +370,21 @@ qint32 SoundManager::playSound(qint16 buffer, const QString& filename, bool loop
         return eCannotPlaySound;
     }
 
+    if (reloadIsUnsafe(buffer, fullPath)) {
+        qWarning() << "playSound: buffer" << (buffer + 1) << "is still decoding its last file;"
+                   << "skipped" << filename;
+        return eCannotPlaySound;
+    }
+
     // Stop current sound in buffer
     sb.spatialSound->stop();
 
-    // Resolve file path
-    QString fullPath = resolveFilePath(filename);
-
-    // Path length limit (original: methods_sounds.cpp:169-170)
-    if (fullPath.length() > 127)
-        return eBadParameter;
-
-    if (!QFile::exists(fullPath)) {
-        qWarning() << "playSound: File not found:" << fullPath;
-        return eFileNotFound;
-    }
-
-    // Set source
-    sb.spatialSound->setSource(QUrl::fromLocalFile(fullPath));
+    // Set source.  QSpatialSound ignores a source equal to its current one, so
+    // only a different file starts a new decode.
+    const QUrl sourceUrl = QUrl::fromLocalFile(fullPath);
+    if (sb.spatialSound->source() != sourceUrl)
+        sb.loadTimer.start();
+    sb.spatialSound->setSource(sourceUrl);
     sb.filename = fullPath;
 
     // Set looping
@@ -400,48 +426,142 @@ qint32 SoundManager::playSound(qint16 buffer, const QString& filename, bool loop
     sb.spatialSound->play();
     sb.isPlaying = true;
 
-    // M140: probe sound duration so releaseInactiveSoundBuffers() can detect completion.
-    // Only needed for non-looping sounds (looping sounds are released by stopSound()).
-    // QAudioDecoder decodes asynchronously; duration is emitted via durationChanged once
-    // enough of the file header has been read (typically within a few milliseconds).
-    // We capture buffer index by value so the lambda is safe even if 'this' outlives it.
+    // M140: record the sound's duration so releaseInactiveSoundBuffers() can detect
+    // completion.  Only needed for non-looping sounds (looping sounds are released by
+    // stopSound()).
     sb.playDurationMs = -1; // Reset: probe pending
     sb.playTimer.restart();
+    ++sb.playGeneration;
 
-    if (!loop) {
-        // Capture alive guard so the lambda doesn't touch freed SoundManager state.
-        std::weak_ptr<bool> weakAlive{m_alive};
-        int bufIdx = buffer; // 0-based
-
-        auto* decoder = new QAudioDecoder(nullptr);
-        decoder->setSource(QUrl::fromLocalFile(fullPath));
-
-        // durationChanged fires once the decoder has read enough of the file header.
-        QObject::connect(decoder, &QAudioDecoder::durationChanged, decoder,
-                         [this, weakAlive, bufIdx, decoder](qint64 duration) {
-                             auto alive = weakAlive.lock();
-                             if (!alive || !*alive) {
-                                 decoder->deleteLater();
-                                 return;
-                             }
-                             if (duration > 0)
-                                 m_soundBuffers[bufIdx].playDurationMs = duration;
-                             decoder->deleteLater();
-                         });
-
-        // If decoding fails or duration stays unknown, clean up the decoder.
-        // Use qOverload to resolve the ambiguity between the error() property getter
-        // and the error(QAudioDecoder::Error) signal in Qt 6.
-        QObject::connect(decoder, qOverload<QAudioDecoder::Error>(&QAudioDecoder::error), decoder,
-                         [decoder](QAudioDecoder::Error /*err*/) { decoder->deleteLater(); });
-
-        decoder->start();
-    }
+    if (!loop)
+        probeDuration(buffer, fullPath);
 
     qDebug() << "Playing sound:" << filename << "buffer:" << (buffer + 1) << "loop:" << loop
              << "volume:" << linearVolume << "pan:" << pan;
 
     return eOK;
+}
+
+/**
+ * reloadIsUnsafe - Would giving this buffer a new file destroy a running decoder?
+ *
+ * QSpatialSound::setSource() destroys the QAudioDecoder of the previous file.
+ * On macOS (Qt 6.9) destroying a decoder that is still reading crashes the
+ * reader thread, so a buffer whose last file was loaded moments ago must not
+ * be given a different one.  The same file is safe: setSource() ignores it.
+ *
+ * @param index Buffer index (0-9, internal 0-based)
+ * @param fullPath Resolved path of the file to play
+ */
+bool SoundManager::reloadIsUnsafe(int index, const QString& fullPath) const
+{
+    const SoundBuffer& sb = m_soundBuffers[index];
+    if (!sb.spatialSound || !sb.loadTimer.isValid())
+        return false;
+    if (sb.spatialSound->source() == QUrl::fromLocalFile(fullPath))
+        return false;
+    return sb.loadTimer.elapsed() < SOUND_RELOAD_GUARD_MS;
+}
+
+/**
+ * probeDuration - Record how long the sound now in a buffer plays
+ *
+ * WAV files carry their length in the header, so no decoding is needed.  Other
+ * formats are decoded in full.  The decoder is deleted only once it reports
+ * finished or an error: Qt 6.9's macOS decoder crashes when destroyed while its
+ * reader thread is running, which is what deleting it on durationChanged did.
+ *
+ * @param index Buffer index (0-9, internal 0-based)
+ * @param fullPath Resolved path of the sound file
+ */
+void SoundManager::probeDuration(int index, const QString& fullPath)
+{
+    SoundBuffer& sb = m_soundBuffers[index];
+
+    const qint64 wavMs = wavDurationMs(fullPath);
+    if (wavMs >= 0) {
+        sb.playDurationMs = wavMs;
+        return;
+    }
+
+    // Capture alive guard so the lambda doesn't touch freed SoundManager state.
+    std::weak_ptr<bool> weakAlive{m_alive};
+    const quint64 generation = sb.playGeneration;
+
+    auto* decoder = new QAudioDecoder(nullptr);
+    decoder->setSource(QUrl::fromLocalFile(fullPath));
+
+    QObject::connect(decoder, &QAudioDecoder::durationChanged, decoder,
+                     [this, weakAlive, index, generation](qint64 duration) {
+                         auto alive = weakAlive.lock();
+                         if (!alive || !*alive || duration <= 0)
+                             return;
+                         // Ignore a probe that outlived its sound: the buffer
+                         // has since been given another one.
+                         SoundBuffer& current = m_soundBuffers[index];
+                         if (current.playGeneration == generation)
+                             current.playDurationMs = duration;
+                     });
+
+    // The reader thread waits while decoded buffers pile up; drain them.
+    QObject::connect(decoder, &QAudioDecoder::bufferReady, decoder,
+                     [decoder]() { decoder->read(); });
+
+    QObject::connect(decoder, &QAudioDecoder::finished, decoder, &QObject::deleteLater);
+    // Use qOverload to resolve the ambiguity between the error() property getter
+    // and the error(QAudioDecoder::Error) signal in Qt 6.
+    QObject::connect(decoder, qOverload<QAudioDecoder::Error>(&QAudioDecoder::error), decoder,
+                     &QObject::deleteLater);
+
+    decoder->start();
+}
+
+/**
+ * wavDurationMs - Read a WAV file's duration from its RIFF header
+ *
+ * Duration is the size of the data chunk over the byte rate in the fmt chunk.
+ * A data size larger than the file (streamed WAVs write 0xFFFFFFFF) is clamped
+ * to the bytes actually present.
+ *
+ * @param path Path of the file
+ * @return Duration in milliseconds, rounded up; -1 if not a readable WAV file
+ */
+qint64 SoundManager::wavDurationMs(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return -1;
+
+    const QByteArray riff = file.read(12);
+    if (riff.size() < 12 || !riff.startsWith("RIFF") || riff.mid(8, 4) != "WAVE")
+        return -1;
+
+    quint32 byteRate = 0;
+    for (;;) {
+        const QByteArray header = file.read(8);
+        if (header.size() < 8)
+            return -1;
+        const QByteArray id = header.left(4);
+        const qint64 size = qFromLittleEndian<quint32>(header.constData() + 4);
+        const qint64 bodyStart = file.pos();
+
+        if (id == "data") {
+            if (byteRate == 0)
+                return -1;
+            const qint64 dataBytes = qMin(size, file.size() - bodyStart);
+            return (dataBytes * 1000 + byteRate - 1) / byteRate;
+        }
+        if (id == "fmt ") {
+            // fmt body: format(2) channels(2) sampleRate(4) byteRate(4) ...
+            const QByteArray fmt = file.read(12);
+            if (size < 12 || fmt.size() < 12)
+                return -1;
+            byteRate = qFromLittleEndian<quint32>(fmt.constData() + 8);
+        }
+        // Chunks are padded to an even size.
+        if (!file.seek(bodyStart + size + (size & 1)))
+            return -1;
+    }
 }
 
 /**

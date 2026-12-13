@@ -53,7 +53,23 @@ struct SoundBuffer {
     // playDurationMs == -1 means duration is not yet known (probe pending or failed).
     QElapsedTimer playTimer;
     qint64 playDurationMs = -1;
+
+    // Bumped on every play, so a late duration probe for an earlier sound
+    // cannot overwrite the duration of the sound now in this buffer.
+    quint64 playGeneration = 0;
+
+    // Started when a new file is handed to spatialSound->setSource().
+    // QSpatialSound decodes the file with a QAudioDecoder that it destroys on
+    // the next setSource(); see SOUND_RELOAD_GUARD_MS.
+    QElapsedTimer loadTimer;
 };
+
+// Qt 6.9's macOS audio decoder (AVFAudioDecoder) crashes if it is destroyed
+// while its reader thread is still decoding: the thread keeps using the freed
+// decoder.  QSpatialSound destroys its decoder whenever its source changes, so
+// a buffer is not given a different file until this long after its last load.
+// Short sound files decode in a few milliseconds.
+inline constexpr qint64 SOUND_RELOAD_GUARD_MS = 500;
 
 class SoundManager {
   public:
@@ -85,7 +101,16 @@ class SoundManager {
     void initialize();
     void cleanup();
 
+    // Duration of a RIFF/WAVE file read from its header, in milliseconds;
+    // -1 if the file is not a readable WAVE file.
+    static qint64 wavDurationMs(const QString& path);
+
   private:
+    // True if giving buffer `index` the file `fullPath` could destroy a decoder
+    // that QSpatialSound is still running (see SOUND_RELOAD_GUARD_MS).
+    bool reloadIsUnsafe(int index, const QString& fullPath) const;
+    void probeDuration(int index, const QString& fullPath);
+
     IWorldContext& m_ctx;
 
     // UAF guard: set to false in cleanup(); MSP lambdas weak_ptr-check before use.
