@@ -79,7 +79,11 @@ jobs:
   build-macos:
     name: Build macOS
     if: ${{ inputs.macos }}
-    runs-on: macos-latest
+    # macos-latest is macOS 26: its build and Homebrew bottles need macOS 26
+    # to launch.  Build on 15 so the app runs on macOS 15.
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     timeout-minutes: 150
     steps:
       - name: Checkout
@@ -116,7 +120,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/mushkin/Qt-static
-          key: qt-static-6.9.3-macos-${{ runner.arch }}-v4
+          key: qt-static-6.9.3-macos15-${{ runner.arch }}-v4
 
       - name: Build Static Binary
         run: ./scripts/build-macos-static.sh
